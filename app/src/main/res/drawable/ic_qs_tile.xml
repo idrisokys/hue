@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hızlı Paylaş (kapalı): birbirine geçen iki yuvarlak uçlu şerit -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2.5" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M4.5,15.5 C6.7,11.8 9.5,9.3 13,9.3 C15,9.3 16.6,10 17.8,11.6 L19.6,14" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2.5" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M19.5,8.5 C17.3,12.2 14.5,14.7 11,14.7 C9,14.7 7.4,14 6.2,12.4 L4.4,10" />
+</vector>

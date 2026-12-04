@@ -1,0 +1,220 @@
+diff -ruN a/qshare_core/src/share/sync.rs w/qshare_core/src/share/sync.rs
+--- a/qshare_core/src/share/sync.rs	2026-12-04 19:07:25.000000000 +0000
++++ w/qshare_core/src/share/sync.rs	2026-12-04 19:23:00.526767875 +0000
+@@ -127,15 +127,35 @@
+ }
+ 
+ /// Cihaz klasörünü (ve içindeki `.qs-device` işaretini) hazırlar.
++/// Y4: aynı adlı, işaretsiz ve içinde (gizli olmayan) öğe bulunan BİR KLASÖR zaten varsa (örn. kullanıcının kendi klasörü bir
++/// cihaz adıyla aynı) işaretlenmez ve hata döner; yoksa o klasör sonraki eşitlemelerde "karşı cihaz kopyası" sayılıp içindeki
++/// kullanıcı dosyaları silinebilirdi.
+ pub fn ensure_dev_dir(dir: &Path) -> io::Result<()> {
+-    fs::create_dir_all(dir)?;
+     let mark = dir.join(DEV_MARK);
++    if !mark.exists() && dir.is_dir() && has_visible_entries(dir) {
++        return Err(io::Error::new(
++            io::ErrorKind::AlreadyExists,
++            l(
++                "aynı adlı bir klasör zaten var (cihaz klasörü değil); klasörü yeniden adlandırın ya da taşıyın",
++                "a folder with this name already exists (not a device folder); rename or move that folder",
++            ),
++        ));
++    }
++    fs::create_dir_all(dir)?;
+     if !mark.exists() {
+         fs::write(mark, b"")?;
+     }
+     Ok(())
+ }
+ 
++/// Klasörde adı `.` ile başlamayan en az bir öğe var mı (okunamazsa true: temkinli).
++fn has_visible_entries(dir: &Path) -> bool {
++    match fs::read_dir(dir) {
++        Ok(rd) => rd.flatten().any(|e| !e.file_name().to_string_lossy().starts_with('.')),
++        Err(_) => true,
++    }
++}
++
+ /// Karşı taraf zamanı saniye olarak bildirirse (1e11'den küçük) milisaniyeye çevirir.
+ pub fn ms(t: i64) -> i64 {
+     if t > 0 && t < 100_000_000_000 { t * 1000 } else { t }
+@@ -147,16 +167,38 @@
+ /// başka cihazlardan alınan kopyalar (içinde `.qs-device` olan klasörler) her zaman atlanır.
+ pub fn local(sc: &Scope) -> HashMap<String, Item> {
+     let mut out = HashMap::new();
+-    walk(&sc.root, "", 0, sc, &mut out);
++    walk(&sc.root, "", 0, sc, &mut out, &mut true);
+     out
+ }
+ 
+-fn walk(d: &Path, prefix: &str, depth: usize, sc: &Scope, out: &mut HashMap<String, Item>) {
++/// Y3: `local` ile aynı, ama taramada bir klasör OKUNAMADIYSA (izin, depolama hazır değil, G/Ç hatası) `None` döner.
++/// Eksik bir yerel ağaç `plan_prune`'a verilirse karşıdaki kopyaların bir kısmı/tamamı silinirdi. Klasörün hiç var olmaması
++/// (NotFound) hata değil, boş ağaçtır (ilk eşitleme / klasör henüz yok).
++pub fn local_checked(sc: &Scope) -> Option<HashMap<String, Item>> {
++    let mut out = HashMap::new();
++    let mut ok = true;
++    walk(&sc.root, "", 0, sc, &mut out, &mut ok);
++    ok.then_some(out)
++}
++
++fn walk(d: &Path, prefix: &str, depth: usize, sc: &Scope, out: &mut HashMap<String, Item>, ok: &mut bool) {
+     if depth > MAX_DEPTH {
+         return;
+     }
+-    let Ok(rd) = fs::read_dir(d) else { return };
+-    for e in rd.flatten() {
++    let rd = match fs::read_dir(d) {
++        Ok(r) => r,
++        Err(e) => {
++            if e.kind() != io::ErrorKind::NotFound {
++                *ok = false;
++            }
++            return;
++        }
++    };
++    for e in rd {
++        let Ok(e) = e else {
++            *ok = false; // dizin okuması ortasında hata: liste eksik olabilir
++            continue;
++        };
+         let Some(raw) = e.file_name().to_str().map(|s| s.to_string()) else { continue };
+         let name = nfc(&raw);
+         let Ok(ft) = e.file_type() else { continue };
+@@ -169,7 +211,7 @@
+                 continue;
+             }
+             out.insert(rel.clone(), Item { rel: rel.clone(), dir: true, size: 0, mtime: 0 });
+-            walk(&e.path(), &format!("{rel}/"), depth + 1, sc, out);
++            walk(&e.path(), &format!("{rel}/"), depth + 1, sc, out, ok);
+         } else if is_sync_name(&name, sc.dl) {
+             let (size, mtime) = fs::metadata(e.path()).map(|m| (m.len() as i64, mtime_ms(&m))).unwrap_or((0, 0));
+             out.insert(rel.clone(), Item { rel, dir: false, size, mtime });
+@@ -654,13 +696,20 @@
+             let hdr_sub = sc.hdr(Some(&me_dir)); // karşıdaki bizim klasörümüz
+             // İki yerel tarama ile iki manifesto indirme aynı anda
+             let (loc, have_loc, m_sub, m_own) = std::thread::scope(|s| {
+-                let h1 = s.spawn(|| local(sc));
++                let h1 = s.spawn(|| local_checked(sc));
+                 let h2 = s.spawn(|| local(&theirs));
+                 let h3 = s.spawn(|| fetch_manifest(p, sc.dl, &hdr_sub));
+                 let own = fetch_manifest(p, sc.dl, &hdr_own);
+                 let sub = h3.join().unwrap_or_else(|_| Err(ShareError("panic".to_string())));
+-                (h1.join().unwrap_or_default(), h2.join().unwrap_or_default(), sub, own)
++                (h1.join().ok().flatten(), h2.join().unwrap_or_default(), sub, own)
+             });
++            // Y3: yerel ağaç eksik/okunamadıysa HİÇBİR ŞEY yapma (aksi halde plan_prune karşıdaki kopyaları siler)
++            let Some(loc) = loc else {
++                return err(
++                    "yerel klasör okunamadı; eşitleme durduruldu (karşıdaki kopyalar silinmesin diye)",
++                    "could not read the local folder; sync stopped (so copies on the other device are not deleted)",
++                );
++            };
+             let (m_own, m_sub) = (m_own?, m_sub?);
+             let (mk_remote, push) = plan_copy(&loc, &m_sub.items);
+             let (mk_local, pull) = plan_copy(&m_own.items, &have_loc);
+@@ -681,3 +730,67 @@
+     }
+     res
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn tmp(name: &str) -> PathBuf {
++        let d = std::env::temp_dir().join(format!("plan_sync_unit_{}_{}", name, std::process::id()));
++        let _ = fs::remove_dir_all(&d);
++        fs::create_dir_all(&d).unwrap();
++        d
++    }
++
++    /// Y3: okunamayan kök (burada: klasör yerine dosya) `None`; hiç var olmayan kök boş ağaç; normal klasör dolu ağaç.
++    #[test]
++    fn local_checked_separates_unreadable_from_missing() {
++        let d = tmp("lc");
++        fs::write(d.join("n1.txt"), "x").unwrap();
++        fs::create_dir_all(d.join("alt")).unwrap();
++        fs::write(d.join("alt/n2.txt"), "y").unwrap();
++        let ok = local_checked(&Scope::link(&d)).expect("okunabilir klasör");
++        assert!(ok.contains_key("n1.txt") && ok.contains_key("alt") && ok.contains_key("alt/n2.txt"));
++        assert_eq!(ok.len(), 3);
++
++        let missing = local_checked(&Scope::link(d.join("yok"))).expect("olmayan klasör = boş ağaç");
++        assert!(missing.is_empty());
++
++        // klasör yerine düz dosya: read_dir NotFound DEĞİL hata verir -> None (plan_prune'a eksik ağaç gitmesin)
++        assert!(local_checked(&Scope::link(d.join("n1.txt"))).is_none());
++        // eski `local` davranışı değişmedi: sessizce boş döner
++        assert!(local(&Scope::link(d.join("n1.txt"))).is_empty());
++        let _ = fs::remove_dir_all(&d);
++    }
++
++    /// Y4: kullanıcının kendi dolu klasörü cihaz klasörü yapılmaz; boş/işaretli/yalnız gizli içerikli klasör yapılır.
++    #[test]
++    fn ensure_dev_dir_refuses_foreign_nonempty_folder() {
++        let d = tmp("dev");
++        // kullanıcının kendi klasörü (işaretsiz, içinde not var)
++        let own = d.join("Telefonum");
++        fs::create_dir_all(&own).unwrap();
++        fs::write(own.join("not.txt"), "benim").unwrap();
++        assert!(ensure_dev_dir(&own).is_err());
++        assert!(!own.join(DEV_MARK).exists(), "işaret yazılmamalı");
++        assert_eq!(fs::read_to_string(own.join("not.txt")).unwrap(), "benim");
++
++        // yeni klasör: oluşturulur + işaretlenir; ikinci çağrı da başarılı (işaretli klasör içeriği olsa bile)
++        let fresh = d.join("Yeni");
++        ensure_dev_dir(&fresh).unwrap();
++        assert!(fresh.join(DEV_MARK).exists());
++        fs::write(fresh.join("a.txt"), "x").unwrap();
++        ensure_dev_dir(&fresh).unwrap();
++
++        // boş klasör ve yalnızca gizli öğe içeren klasör işaretlenebilir
++        let empty = d.join("Bos");
++        fs::create_dir_all(&empty).unwrap();
++        ensure_dev_dir(&empty).unwrap();
++        let hid = d.join("Gizli");
++        fs::create_dir_all(&hid).unwrap();
++        fs::write(hid.join(".DS_Store"), "").unwrap();
++        ensure_dev_dir(&hid).unwrap();
++        assert!(hid.join(DEV_MARK).exists());
++        let _ = fs::remove_dir_all(&d);
++    }
++}
+diff -ruN a/qshare_core/tests/share_loopback.rs w/qshare_core/tests/share_loopback.rs
+--- a/qshare_core/tests/share_loopback.rs	2026-12-04 19:07:25.000000000 +0000
++++ w/qshare_core/tests/share_loopback.rs	2026-12-04 19:23:18.714768957 +0000
+@@ -415,3 +415,33 @@
+     assert_eq!(fs::read_to_string(a.join("n1.txt")).unwrap(), "bir");
+     assert!(!a.join("B").exists(), "karşı cihaz klasörü oluşmamalı");
+ }
++
++/// Y3: yerel kök okunamıyorsa (burada: klasör yerine düz dosya) eşitleme hata ile durmalı; eskiden yerel ağaç BOŞ sayılıp
++/// karşıdaki bizim adımızı taşıyan kopyanın TAMAMI silinirdi. Sonra sağlam kökle eşitleme normal sürmeli.
++#[test]
++fn unreadable_local_root_never_prunes_remote_copy() {
++    let base = tmp("y3");
++    let (a, b) = (base.join("A"), base.join("B"));
++    fs::create_dir_all(&a).unwrap();
++    fs::create_dir_all(&b).unwrap();
++    write(&a, "alt/n1.txt", "bir");
++    write(&b, "b.txt", "iki");
++
++    let (srv, _ev) = start(&base.join("recvB"), Some(b.clone()));
++    let peer = sync::Peer { name: "B".into(), addr: format!("127.0.0.1:{}", srv.port()) };
++
++    let r = sync::run("A", Some(&sc(&a)), &[peer.clone()]);
++    assert!(r.error.is_none() && r.errors.is_empty(), "{r:?}");
++    assert_eq!(fs::read_to_string(b.join("A/alt/n1.txt")).unwrap(), "bir");
++
++    let fake_root = base.join("kok.txt");
++    fs::write(&fake_root, "dosya, klasör değil").unwrap();
++    let r = sync::run("A", Some(&sc(&fake_root)), &[peer.clone()]);
++    assert!(!r.errors.is_empty(), "hata beklenirdi: {r:?}");
++    assert_eq!((r.peers, r.sent, r.got, r.removed), (0, 0, 0, 0), "{r:?}");
++    assert_eq!(fs::read_to_string(b.join("A/alt/n1.txt")).unwrap(), "bir", "karşıdaki kopya silinmemeli");
++
++    let r = sync::run("A", Some(&sc(&a)), &[peer.clone()]);
++    assert!(r.errors.is_empty(), "{r:?}");
++    assert_eq!(fs::read_to_string(b.join("A/alt/n1.txt")).unwrap(), "bir");
++}
