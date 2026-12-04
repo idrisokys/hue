@@ -1,13 +1,4 @@
-pluginManagement {
-    repositories { google(); mavenCentral(); gradlePluginPortal() }
-}
-dependencyResolutionManagement {
-    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-    repositories {
-        google(); mavenCentral()
-        maven { setUrl("https://www.jitpack.io") }   // androidphotofilters (editör filtreleri) için gerekli
-    }
-}
-rootProject.name = "MyL"
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "HueTV"
 include(":app")
-include(":basic-editor")
